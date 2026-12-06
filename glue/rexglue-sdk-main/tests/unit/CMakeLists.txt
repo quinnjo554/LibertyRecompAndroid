@@ -116,6 +116,7 @@ add_executable(unit_tests
     system/gta4_loading_parallax_fix_test.cpp
     system/gta4_source_inspector_test.cpp
     system/gta4_population_policy_test.cpp
+    system/gta4_stale_child_guard_test.cpp
     system/gta4_multiplayer_64_policy_test.cpp
     system/gta4_voice_policy_test.cpp
     system/content_manager_test.cpp
@@ -181,6 +182,10 @@ target_include_directories(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/thirdparty/crypto
 )
 
+# gta4_stale_child_guard_test reads the checked-in generated code.
+target_compile_definitions(unit_tests PRIVATE
+    GTA4_GENERATED_DIR="${PROJECT_SOURCE_DIR}/gta4-recomp/generated"
+)
 target_link_libraries(unit_tests PRIVATE
     rexcodegen
     rexruntime
