@@ -8,6 +8,7 @@
 #include <vector>
 #include "graphics/gta4_native/native_working_set.h"
 #include "graphics/gta4_native/native_descriptor_backend.h"
+#include "graphics/gta4_native/native_spirv_descriptor_remap.h"
 
 // Compile the production Vulkan binding integration in a command-recording
 // fixture. The planner and all descriptor publication code are the real source;
@@ -15,6 +16,7 @@
 namespace descriptor_runtime_contract {
 using rex::graphics::gta4_native::NativeDescriptorStatus;
 using rex::graphics::gta4_native::NativeDescriptorWorkingSet;
+using rex::graphics::gta4_native::NativeMergedTextureBinding;
 constexpr size_t kShaderTextureCount = 4;
 struct NativeFrameContextRing {
   static constexpr uint32_t kSlotCount = 2;
