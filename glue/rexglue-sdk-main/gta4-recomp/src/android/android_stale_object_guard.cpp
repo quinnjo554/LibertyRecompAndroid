@@ -108,10 +108,12 @@ static bool GuardedMatrixCopy(PPCContext& ctx, uint8_t* base, uint32_t object_of
 
 // sub_8297CE78 walks an object's child table (object+48+648+i*4) and reads the
 // child's words at +100 and +108 straight away: the same freed-object race, a
-// crash with the game standing still (2026-10-09). The edit that
-// tools/apply_generated_patches.py makes in the generated code asks here and,
-// for a child that no longer leads to mapped memory, takes the title's
-// empty-table path.
+// crash with the game standing still (2026-10-09). The function loads a child
+// from the table in two loops, and tools/apply_generated_patches.py (see its
+// CHILD_LOADS) guards both: a child that no longer leads to mapped memory
+// takes the title's empty-table path (r24 loop) or becomes null for the
+// title's own null check (r27 loop; child=000000E2 crashed a Retroid Pocket
+// 5 there, 2026-12-06).
 extern "C" bool GTA4_StaleChildGuard(uint32_t child) {
   if (!REXCVAR_GET(gta4_stale_object_guard) || Readable(child + 100, 12)) return true;
   const uint64_t count = g_stale_objects.fetch_add(1, std::memory_order_relaxed) + 1;
