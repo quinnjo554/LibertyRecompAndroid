@@ -196,6 +196,7 @@ The full walkthrough, including the `install/` folder and older versions, is in
 | [Advanced configuration](docs/android/ADVANCED.md) | `args.txt` settings, live tuning, driver selection, logs, performance presets |
 | [What was done for Android](docs/android/PORTING.md) | Technical write-up of the port: build, platform layer, driver, renderer and stability work |
 | [Building from source](docs/android/BUILDING.md) | Building the APK yourself |
+| [RP5 testing handoff](docs/android/RP5_HANDOFF.md) | Device testing, crash triage, and fix verification |
 | [Upstream README](README_UPSTREAM.md) | The original Liberty Recompiled README (desktop builds, mods, online) |
 
 ## Credits
