@@ -176,7 +176,7 @@ final class CrashReports {
             summary += " (status " + exit.getStatus() + ")";
         }
 
-        text.append("Liberty Recompiled for Android - crash report\n");
+        text.append(context.getString(R.string.app_name)).append(" for Android - crash report\n");
         text.append("summary: ").append(summary).append('\n');
         text.append("time: ").append(new Date(exit.getTimestamp())).append('\n');
         text.append("process: ").append(exit.getProcessName()).append(" pid ").append(exit.getPid())
@@ -191,7 +191,8 @@ final class CrashReports {
                 .append(exit.getRss() / 1024).append(" MB\n");
         text.append('\n');
 
-        String launch = read(new File(dataRoot, "last_launch.txt"));
+        File launchFile = new File(dataRoot, "last_launch.txt");
+        String launch = read(launchFile);
         if (!launch.isEmpty()) {
             text.append("---- last launch (device, GPU, driver)\n").append(launch).append('\n');
         }
@@ -202,8 +203,9 @@ final class CrashReports {
             if (trace_text.length() > 60000) trace_text = trace_text.substring(0, 60000) + "\n...";
             text.append("---- trace\n").append(trace_text).append('\n');
         }
-        String runtimeLog = newestRuntimeLog(dataRoot);
-        if (!runtimeLog.isEmpty()) text.append("---- runtime log (end)\n").append(runtimeLog).append('\n');
+        text.append("---- runtime log (end)\n")
+                .append(sessionRuntimeLog(dataRoot, launchFile.lastModified(), exit.getTimestamp()))
+                .append('\n');
 
         File report = new File(dir, "crash-" + stamp + ".txt");
         writeFile(report, text.toString().getBytes(StandardCharsets.UTF_8));
@@ -213,11 +215,23 @@ final class CrashReports {
         Log.i(TAG, "saved " + report + ": " + summary);
     }
 
-    private static String newestRuntimeLog(File dataRoot) {
+    /**
+     * The end of the runtime log the crashed session wrote: the newest log last
+     * written by the exit, and not before that session's launch. A log from
+     * another session would mislead.
+     */
+    private static String sessionRuntimeLog(File dataRoot, long launchedAt, long exitedAt) {
         File[] logs = new File(dataRoot, "Liberty Recompiled/logs").listFiles(File::isFile);
-        if (logs == null || logs.length == 0) return "";
-        File newest = logs[0];
-        for (File log : logs) if (log.lastModified() > newest.lastModified()) newest = log;
+        File newest = null;
+        if (logs != null) {
+            for (File log : logs) {
+                if (log.lastModified() > exitedAt + 5000) continue;
+                if (newest == null || log.lastModified() > newest.lastModified()) newest = log;
+            }
+        }
+        if (newest == null || (launchedAt <= exitedAt && newest.lastModified() < launchedAt)) {
+            return "(none: the crashed session wrote no log)";
+        }
         String text = read(newest);
         String[] lines = text.split("\n");
         int from = Math.max(0, lines.length - 80);

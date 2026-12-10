@@ -10,6 +10,7 @@
 #include <rex/rex_app.h>
 #include <rex/system/achievement_manager.h>
 
+#include "gta4_fps_overlay.h"
 #include "gta4_init.h"
 
 namespace rex::system::xam {
@@ -104,4 +105,5 @@ class GTA4App final : public rex::ReXApp {
   std::unique_ptr<gta4::input::UserMusicPlayer> user_music_player_;
   std::unique_ptr<gta4::input::TextChatDialog> text_chat_dialog_;
   std::unique_ptr<gta4::input::ContextTouchOverlay> context_touch_overlay_;
+  std::unique_ptr<gta4::FpsOverlay> fps_overlay_;
 };

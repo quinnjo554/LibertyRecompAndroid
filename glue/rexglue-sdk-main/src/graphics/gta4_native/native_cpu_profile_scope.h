@@ -1,17 +1,25 @@
 #pragma once
 #include <rex/chrono/clock.h>
+#include <atomic>
 #include <type_traits>
 #include <utility>
 #include "native_cpu_profile.h"
 
 namespace rex::graphics::gta4_native::profile {
 inline thread_local CpuRecorder* current_cpu_recorder = nullptr;
+// Live non-null bindings on any thread. Zero means every thread's recorder is
+// null, so scopes skip the thread_local read (a TLSDESC call in a dlopen'd
+// library) on every draw while no capture runs.
+inline std::atomic<uint32_t> cpu_recorder_bindings{0};
+inline CpuRecorder* CurrentCpuRecorder() {
+  return cpu_recorder_bindings.load(std::memory_order_relaxed) ? current_cpu_recorder : nullptr;
+}
 inline uint64_t CpuTick() {
   return rex::chrono::Clock::QueryHostTickCount();
 }
 class CpuScope {
  public:
-  explicit CpuScope(CpuOp op) : owner_(current_cpu_recorder) {
+  explicit CpuScope(CpuOp op) : owner_(CurrentCpuRecorder()) {
     if (owner_ && owner_->active())
       token_ = owner_->Enter(op, CpuTick());
   }
@@ -31,7 +39,7 @@ class CpuScope {
 };
 class CpuPhaseScope {
  public:
-  explicit CpuPhaseScope(CpuPhase phase) : owner_(current_cpu_recorder) {
+  explicit CpuPhaseScope(CpuPhase phase) : owner_(CurrentCpuRecorder()) {
     if (owner_)
       prior_ = owner_->SetPhase(phase);
   }
@@ -50,7 +58,7 @@ class CpuPhaseScope {
 };
 class CpuContextScope {
  public:
-  explicit CpuContextScope(CpuContext context) : owner_(current_cpu_recorder) {
+  explicit CpuContextScope(CpuContext context) : owner_(CurrentCpuRecorder()) {
     if (owner_)
       prior_ = owner_->SetContext(context);
   }
@@ -58,9 +66,8 @@ class CpuContextScope {
   // otherwise chase pipeline and shader pointers for nothing.
   template <typename MakeContext,
             typename = std::enable_if_t<std::is_invocable_r_v<CpuContext, MakeContext&>>>
-  explicit CpuContextScope(MakeContext&& make)
-      : owner_(current_cpu_recorder && current_cpu_recorder->active() ? current_cpu_recorder
-                                                                       : nullptr) {
+  explicit CpuContextScope(MakeContext&& make) : owner_(CurrentCpuRecorder()) {
+    if (owner_ && !owner_->active()) owner_ = nullptr;
     if (owner_)
       prior_ = owner_->SetContext(make());
   }
@@ -75,12 +82,20 @@ class CpuContextScope {
 };
 class CpuRecorderBinding {
  public:
-  explicit CpuRecorderBinding(CpuRecorder* recorder) : prior_(current_cpu_recorder) {
-    current_cpu_recorder = recorder;
+  explicit CpuRecorderBinding(CpuRecorder* recorder)
+      : recorder_(recorder), prior_(current_cpu_recorder) {
+    if (recorder_) cpu_recorder_bindings.fetch_add(1, std::memory_order_relaxed);
+    current_cpu_recorder = recorder_;
   }
-  ~CpuRecorderBinding() { current_cpu_recorder = prior_; }
+  ~CpuRecorderBinding() {
+    current_cpu_recorder = prior_;
+    if (recorder_) cpu_recorder_bindings.fetch_sub(1, std::memory_order_relaxed);
+  }
+  CpuRecorderBinding(const CpuRecorderBinding&) = delete;
+  CpuRecorderBinding& operator=(const CpuRecorderBinding&) = delete;
 
  private:
+  CpuRecorder* recorder_;
   CpuRecorder* prior_;
 };
 template <typename Fn>

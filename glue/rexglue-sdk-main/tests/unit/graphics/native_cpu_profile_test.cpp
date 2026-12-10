@@ -3,6 +3,7 @@
 #include <numeric>
 #include <thread>
 #include "graphics/gta4_native/native_cpu_profile.h"
+#include "graphics/gta4_native/native_cpu_profile_scope.h"
 #include "graphics/gta4_native/native_profile_detail.h"
 
 namespace prof = rex::graphics::gta4_native::profile;
@@ -146,6 +147,37 @@ TEST_CASE("detailed CPU collector generations are independent across threads",
   second.join();
   CHECK(frames[0].measurements[0].self_ticks == 4);
   CHECK(frames[1].measurements[0].self_ticks == 5);
+}
+
+TEST_CASE("CPU scopes record only on the thread bound to a running recorder",
+          "[native-profiler-detail]") {
+  const auto driver_calls = [](const prof::CpuFrameData& frame) {
+    uint64_t calls = 0;
+    for (const auto& m : frame.measurements)
+      if (m.op == prof::CpuOp::kDriverDraw) calls += m.calls;
+    return calls;
+  };
+  prof::CpuRecorder r;
+  { prof::CpuScope unbound(prof::CpuOp::kDriverDraw); }
+  REQUIRE(r.Begin(prof::CpuTick()));
+  { prof::CpuScope unbound(prof::CpuOp::kDriverDraw); }
+  {
+    const prof::CpuRecorderBinding binding(&r);
+    { prof::CpuScope bound(prof::CpuOp::kDriverDraw); }
+    {
+      const prof::CpuRecorderBinding hidden(nullptr);
+      prof::CpuScope suppressed(prof::CpuOp::kDriverDraw);
+    }
+    std::thread([] { prof::CpuScope other_thread(prof::CpuOp::kDriverDraw); }).join();
+    {
+      const prof::CpuPhaseScope phase(prof::CpuPhase::kRecording);
+      CHECK(r.phase() == prof::CpuPhase::kRecording);
+      prof::CpuScope bound(prof::CpuOp::kDriverDraw);
+    }
+    CHECK(r.phase() == prof::CpuPhase::kPublish);
+  }
+  { prof::CpuScope after_unbind(prof::CpuOp::kDriverDraw); }
+  CHECK(driver_calls(r.Finish(prof::CpuTick())) == 2);
 }
 
 TEST_CASE("profile export preserves unavailable GPU observations and quoted shader names",

@@ -95,14 +95,14 @@ TEST_CASE("GTA IV native dirty state reuses caller-owned delta storage") {
   gta4::DirtyStateDelta delta;
   gta4::DirtyDeltaScratch scratch;
   REQUIRE(gta4::BuildDirtyStateDelta(words, storage.Layout(), delta, scratch).valid());
-  const size_t scratch_capacity = scratch.dirty_elements.capacity();
+  const size_t scratch_capacity = scratch.element_words.capacity();
   const size_t range_capacity = delta.vertex_constant_ranges.ranges.capacity();
   const size_t mask_capacity = delta.fixed_state_mask.words.capacity();
 
   words = {};
   REQUIRE(gta4::BuildDirtyStateDelta(words, storage.Layout(), delta, scratch).valid());
   REQUIRE_FALSE(delta.Any());
-  REQUIRE(scratch.dirty_elements.capacity() == scratch_capacity);
+  REQUIRE(scratch.element_words.capacity() == scratch_capacity);
   REQUIRE(delta.vertex_constant_ranges.ranges.capacity() == range_capacity);
   REQUIRE(delta.fixed_state_mask.words.capacity() == mask_capacity);
 
@@ -112,6 +112,36 @@ TEST_CASE("GTA IV native dirty state reuses caller-owned delta storage") {
   REQUIRE_FALSE(gta4::BuildDirtyStateDelta(words, invalid_layout, delta, scratch).valid());
   REQUIRE_FALSE(delta.Any());
   REQUIRE(delta.fixed_state_mask.element_count == 0);
+}
+
+TEST_CASE("GTA IV native dirty ranges are sorted, deduplicated and coalesced across words") {
+  // Spans overlap (elements 60..67 twice), one is MSB-first, and runs cross
+  // the 64-element word boundary at 63/64 and end on the last element.
+  const std::array<gta4::DirtyBitSpan, 4> spans{{
+      {0, 0, 64, 60},
+      {1, 0, 8, 60, true},
+      {2, 0, 4, 0},
+      {2, 60, 4, 124},
+  }};
+  gta4::DirtyStateLayout layout;
+  layout.vertex_constants = {spans, 128};
+  gta4::NativeDirtyWords words{};
+  words[0] = 0x00000000000000FF;  // elements 60..67
+  words[1] = 0x81;                // reversed: elements 67 and 60
+  words[2] = 0xF00000000000000B;  // elements 0, 1, 3 and 124..127
+  const gta4::DirtyDeltaBuildResult build = gta4::BuildDirtyStateDelta(words, layout);
+  REQUIRE(build.valid());
+  REQUIRE(build.delta.vertex_constant_ranges.ranges ==
+          std::vector<gta4::DirtyElementRange>{{0, 2}, {3, 1}, {60, 8}, {124, 4}});
+
+  SECTION("every element of a full component is one range") {
+    const std::array<gta4::DirtyBitSpan, 2> full{{{0, 0, 64, 0}, {1, 0, 64, 64}}};
+    layout.vertex_constants = {full, 128};
+    words = {};
+    words[0] = words[1] = std::numeric_limits<uint64_t>::max();
+    REQUIRE(gta4::BuildDirtyStateDelta(words, layout).delta.vertex_constant_ranges.ranges ==
+            std::vector<gta4::DirtyElementRange>{{0, 128}});
+  }
 }
 
 TEST_CASE("GTA IV native dirty layout validation identifies the exact bad span") {

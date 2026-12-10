@@ -17,6 +17,7 @@ add_library(rexcore OBJECT
     input_trace.cpp
     logging.cpp
     memory.cpp
+    perf/frame_rate.cpp
     mutex.cpp
     ring_buffer.cpp
     sha256.cpp

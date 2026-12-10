@@ -347,7 +347,7 @@ public class LauncherActivity extends Activity {
         // The chip model is only known from Android 12 on.
         String soc = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : null;
         String gpu = readFirstLine(new File("/sys/class/kgsl/kgsl-3d0/gpu_model"));
-        return "v" + version + "  ·  " + Build.MODEL
+        return getString(R.string.app_name) + "  ·  v" + version + "  ·  " + Build.MODEL
                 + (soc != null && !soc.isEmpty() && !"unknown".equals(soc) ? "  ·  " + soc : "")
                 + (gpu != null ? "  ·  " + gpu : "");
     }

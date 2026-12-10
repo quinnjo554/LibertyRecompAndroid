@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <rex/perf/frame_rate.h>
 #include <rex/graphics/gta4_native/title_commands.h>
 #include <rex/graphics/gta4_native/anti_aliasing_policy.h>
 #include <rex/graphics/gta4_native/hdr_policy.h>
@@ -1042,6 +1043,7 @@ void GTA4App::OnPostSetup() {
         runtime()->kernel_state()->live_compatibility());
   }
   gta4::frontend_menu::SetConfigPath(native_config_path_);
+  rex::perf::SetFrameRateLogDirectory(native_config_path_.parent_path());
   auto* kernel_state = runtime()->kernel_state();
   auto* live = kernel_state->live_compatibility();
   kernel_state->content_manager()->SetMarketplacePackageAllowlist(std::nullopt);
@@ -1335,6 +1337,7 @@ void GTA4App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   context_touch_overlay_ =
       std::make_unique<gta4::input::ContextTouchOverlay>(
           drawer, immediate_drawer(), native_config_path_.parent_path() / "touch-icons", window());
+  fps_overlay_ = std::make_unique<gta4::FpsOverlay>(drawer);
   text_chat_dialog_ = std::make_unique<gta4::input::TextChatDialog>(
       drawer, [this](bool captured) {
         SetTitleInputCaptured(captured);
@@ -1383,6 +1386,7 @@ void GTA4App::OnShutdown() {
   (void)gta4::input::FlushContextTouchSettings();
   gta4::input::ShutdownContextTouchControls();
   context_touch_overlay_.reset();
+  fps_overlay_.reset();
   rex::ui::UnregisterBind("bind_gta4_all_chat");
   rex::ui::UnregisterBind("bind_gta4_team_chat");
   SetTitleInputCaptured(false);

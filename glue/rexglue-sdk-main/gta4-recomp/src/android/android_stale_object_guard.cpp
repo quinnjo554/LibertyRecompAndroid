@@ -10,58 +10,88 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
+
+#include <fmt/format.h>
 
 #include <rex/cvar.h>
+#include <rex/diagnostics/policy.h>
+#include <rex/logging.h>
 #include <rex/runtime.h>
 
 #include "gta4_init.h"
 
 REXCVAR_DEFINE_BOOL(gta4_stale_object_guard, true, "GTA IV/Stability",
                     "Treat an object whose pointers lead to unmapped memory as absent in "
-                    "sub_8296E480, sub_8296E310, sub_8297CE78 and sub_82477E30 instead of crashing");
+                    "sub_8296E480, sub_8296E310, sub_8297CE78, sub_82477E30 and sub_8296DA90 instead of "
+                    "crashing");
 
 namespace {
 
 std::atomic<uint64_t> g_stale_objects{0};
 
-// Recently confirmed readable 4 KB pages, valid while their heap's access
+// Recently confirmed accessible 4 KB pages, valid while their heap's access
 // epoch is unchanged (it reads 0 during a mutation and moves after it).
-struct ReadablePage {
+struct AccessiblePage {
   const void* heap = nullptr;
   uint64_t epoch = 0;
   uint32_t page = UINT32_MAX;
+  bool writable = false;
 };
-thread_local ReadablePage t_readable_pages[16];
-thread_local uint32_t t_readable_cursor = 0;
+thread_local AccessiblePage t_pages[16];
+thread_local uint32_t t_page_cursor = 0;
 
-bool PageReadable(rex::memory::Memory* memory, uint32_t address) {
+bool PageAccessible(rex::memory::Memory* memory, uint32_t address, bool write) {
   auto* heap = memory->LookupHeap(address);
   if (!heap) return false;
   const uint64_t epoch = heap->access_epoch();
   const uint32_t page = address >> 12;
-  for (const ReadablePage& cached : t_readable_pages) {
-    if (cached.page == page && cached.heap == heap && cached.epoch == epoch && epoch) return true;
+  for (const AccessiblePage& cached : t_pages) {
+    if (cached.page == page && cached.heap == heap && cached.epoch == epoch && epoch) {
+      return !write || cached.writable;
+    }
   }
   const uint32_t first = page << 12;
   using rex::memory::PageAccess;
   const auto access = heap->QueryRangeAccess(first, first + 0xFFF);
-  const bool readable = access == PageAccess::kReadOnly || access == PageAccess::kReadWrite ||
-                        access == PageAccess::kExecuteReadOnly ||
-                        access == PageAccess::kExecuteReadWrite;
-  if (readable && epoch) {
-    t_readable_pages[t_readable_cursor++ % 16] = {heap, epoch, page};
-  }
-  return readable;
+  const bool writable = access == PageAccess::kReadWrite || access == PageAccess::kExecuteReadWrite;
+  const bool readable =
+      writable || access == PageAccess::kReadOnly || access == PageAccess::kExecuteReadOnly;
+  if (readable && epoch) t_pages[t_page_cursor++ % 16] = {heap, epoch, page, writable};
+  return write ? writable : readable;
 }
 
-bool Readable(uint32_t address, uint32_t bytes) {
-  if (!address || !bytes || uint64_t(address) + bytes > uint64_t(UINT32_MAX) + 1) return false;
+bool Accessible(uint32_t address, uint64_t bytes, bool write) {
+  if (!address || !bytes || address + bytes > uint64_t(UINT32_MAX) + 1) return false;
   auto* runtime = rex::Runtime::instance();
   auto* memory = runtime ? runtime->memory() : nullptr;
   if (!memory) return false;
-  const uint32_t end = uint32_t(uint64_t(address) + bytes - 1);
-  if (!PageReadable(memory, address)) return false;
-  return (end >> 12) == (address >> 12) || PageReadable(memory, end);
+  const uint32_t end = uint32_t(address + bytes - 1);
+  for (uint32_t page = address >> 12; page <= end >> 12; ++page) {
+    if (!PageAccessible(memory, page == address >> 12 ? address : page << 12, write)) return false;
+  }
+  return true;
+}
+
+bool Readable(uint32_t address, uint64_t bytes) { return Accessible(address, bytes, false); }
+
+// A live object is written to; a pointer into the title's read-only image
+// (child=832FFF20 faulted on a store, 2026-12-06) is readable but not live.
+bool Writable(uint32_t address, uint64_t bytes) { return Accessible(address, bytes, true); }
+
+// The first few hits and every 1024th go to logcat and to the runtime log, which
+// crash reports quote.
+template <typename... Args>
+void ReportStale(fmt::format_string<Args...> format, Args&&... args) {
+  const uint64_t count = g_stale_objects.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (count > 8 && count % 1024) return;
+  const std::string text = fmt::format(format, std::forward<Args>(args)...);
+  if (rex::diagnostics::IsEnabled(rex::diagnostics::Category::kLogging)) {
+    REXLOG_WARN("stale-object-guard: #{} {}", count, text);  // also reaches logcat
+  } else {
+    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "stale-object-guard: #%llu %s",
+                        static_cast<unsigned long long>(count), text.c_str());
+  }
 }
 
 }  // namespace
@@ -87,12 +117,7 @@ static bool GuardedMatrixCopy(PPCContext& ctx, uint8_t* base, uint32_t object_of
     valid = valid && Readable(typed + 4, 1);
   }
   if (valid) return true;
-  const uint64_t count = g_stale_objects.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (count <= 8 || !(count % 1024)) {
-    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                        "stale-object-guard: #%llu %s owner=%08X object=%08X out=%08X",
-                        static_cast<unsigned long long>(count), name, owner, object, out);
-  }
+  ReportStale("{} owner={:08X} object={:08X} out={:08X}", name, owner, object, out);
   if (Readable(out, 64)) {
     // The title's no-object path: identity rotation, zero translation, with
     // its 1.0/0.0 constants read from the same addresses (lis -32256).
@@ -115,13 +140,8 @@ static bool GuardedMatrixCopy(PPCContext& ctx, uint8_t* base, uint32_t object_of
 // title's own null check (r27 loop; child=000000E2 crashed a Retroid Pocket
 // 5 there, 2026-12-06).
 extern "C" bool GTA4_StaleChildGuard(uint32_t child) {
-  if (!REXCVAR_GET(gta4_stale_object_guard) || Readable(child + 100, 12)) return true;
-  const uint64_t count = g_stale_objects.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (count <= 8 || !(count % 1024)) {
-    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                        "stale-object-guard: #%llu sub_8297CE78 child=%08X",
-                        static_cast<unsigned long long>(count), child);
-  }
+  if (!REXCVAR_GET(gta4_stale_object_guard) || Writable(child + 100, 12)) return true;
+  ReportStale("sub_8297CE78 child={:08X}", child);
   return false;
 }
 
@@ -146,10 +166,39 @@ extern "C" void sub_82477E30(PPCContext& ctx, uint8_t* base) {
     __imp__sub_82477E30(ctx, base);
     return;
   }
-  const uint64_t count = g_stale_objects.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (count <= 8 || !(count % 1024)) {
-    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
-                        "stale-object-guard: #%llu sub_82477E30 child=%08X",
-                        static_cast<unsigned long long>(count), child);
+  ReportStale("sub_82477E30 child={:08X}", child);
+}
+
+// sub_8296DA90(pool r3, owner r4) returns the owner's children (owner+48+648+
+// i*4, count at owner+48+124: the table sub_8297CE78 walks) to the pool as
+// child-48, and sub_82952FD8 later hands slot+48 to sub_8296DB98, which writes
+// up to +1188. A null child became slot FFFFFFD0, and the next allocation
+// faulted at guest 000004A0 (2026-12-06). A child that is not writable memory
+// is dropped from the table instead, and the caller (lr) is reported to find
+// what writes such entries.
+extern "C" void sub_8296DA90(PPCContext& ctx, uint8_t* base) {
+  if (REXCVAR_GET(gta4_stale_object_guard)) {
+    const uint32_t owner = ctx.r4.u32 + 48;
+    if (Readable(owner + 124, 4)) {
+      const uint32_t count = REX_LOAD_U32(owner + 124);
+      const uint32_t table = owner + 648;
+      if (int32_t(count) > 0 && Writable(table, uint64_t(count) * 4)) {
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+          const uint32_t child = REX_LOAD_U32(table + i * 4);
+          if (Writable(child, 1192)) {
+            REX_STORE_U32(table + kept++ * 4, child);
+          } else {
+            ReportStale("sub_8296DA90 owner={:08X} child[{}/{}]={:08X} caller={:08X}", ctx.r4.u32,
+                        i, count, child, uint32_t(ctx.lr));
+          }
+        }
+        if (kept != count) REX_STORE_U32(owner + 124, kept);
+        // With no children left the original would return the owner itself;
+        // with children it returns only them and then clears the count.
+        if (!kept) return;
+      }
+    }
   }
+  __imp__sub_8296DA90(ctx, base);
 }

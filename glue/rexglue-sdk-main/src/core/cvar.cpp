@@ -25,6 +25,10 @@
 
 #include <toml++/toml.hpp>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 namespace rex::cvar {
 
 namespace {
@@ -572,7 +576,10 @@ std::vector<std::string> Init(int argc, char** argv) {
           "--" + entry.name, [name = entry.name](const std::string& value) {
             if (SetFlagByName(name, value)) GetCommandLineValuesStorage()[name] = value;
           },
-          entry.description);
+          entry.description)
+          // args.txt and the Android launcher can both pass an option; throwing
+          // on the repeat would drop the whole command line.
+          ->multi_option_policy(CLI::MultiOptionPolicy::TakeLast);
     }
   }
 
@@ -582,6 +589,11 @@ std::vector<std::string> Init(int argc, char** argv) {
     // TODO(tomc): dumb workaround for the stupid chicken and its egg.
     //             dont call rex logging funcs here for now.
     fprintf(stderr, "cvar: CLI11  parse error: %s\n", e.what());
+#if defined(__ANDROID__)
+    // stderr is discarded on Android, and a parse error drops every option.
+    __android_log_print(ANDROID_LOG_ERROR, "LibertyRecomp", "cvar: command line ignored: %s",
+                        e.what());
+#endif
   }
 
   // Stash unrecognized --options for cvars that register later. Supported

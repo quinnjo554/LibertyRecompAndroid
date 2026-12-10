@@ -51,7 +51,8 @@ struct NativePipelineLookupContext {
 
 // Lives inline in an immutable pipeline-state snapshot. Successful validation
 // can be reused by its later draw without rebuilding or hashing a pipeline key.
-// The owner pointer rejects a memo copied into another snapshot. The context
+// Entries are keyed on their owner's address, so a copy (a new snapshot) could
+// never hit them and starts empty rather than copying dead entries. The context
 // covers renderer/target inputs; fixed state is compared memberwise, not hashed
 // or compared through padding bytes. Null results are never cached, preserving
 // asynchronous compilation and every failure/retry path.
@@ -59,6 +60,14 @@ template <typename FixedState, size_t ColorTargetCount, typename Pipeline>
 class NativePipelineLookupMemo {
  public:
   using Context = NativePipelineLookupContext<ColorTargetCount>;
+
+  NativePipelineLookupMemo() = default;
+  NativePipelineLookupMemo(const NativePipelineLookupMemo&) {}
+  NativePipelineLookupMemo& operator=(const NativePipelineLookupMemo&) {
+    entries_ = {};
+    next_ = 0;
+    return *this;
+  }
 
   Pipeline Find(const void* owner, const FixedState& fixed, const Context& context) const {
     if (!owner || !context.lifetime) return Pipeline{};

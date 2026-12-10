@@ -20,6 +20,7 @@ add_executable(unit_tests
     core/stream_test.cpp
     core/byte_order_test.cpp
     core/chrono_test.cpp
+    core/frame_rate_test.cpp
     audio/audio_conversion_test.cpp
     audio/audio_ring_test.cpp
     audio/audio_clock_test.cpp
@@ -48,6 +49,7 @@ add_executable(unit_tests
     graphics/native_spirv_reflection_test.cpp
     graphics/shader_override_policy_test.cpp
     graphics/dirty_state_delta_test.cpp
+    graphics/temporal_command_capture_test.cpp
     graphics/native_frame_scheduling_test.cpp
     graphics/native_msaa_policy_test.cpp
     graphics/hdr_policy_test.cpp
@@ -117,6 +119,7 @@ add_executable(unit_tests
     system/gta4_source_inspector_test.cpp
     system/gta4_population_policy_test.cpp
     system/gta4_stale_child_guard_test.cpp
+    system/gta4_fps_policy_test.cpp
     system/gta4_multiplayer_64_policy_test.cpp
     system/gta4_voice_policy_test.cpp
     system/content_manager_test.cpp

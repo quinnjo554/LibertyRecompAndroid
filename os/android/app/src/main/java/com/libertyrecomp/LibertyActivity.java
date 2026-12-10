@@ -137,7 +137,7 @@ public class LibertyActivity extends SDLActivity {
             version = info.versionName + " (" + info.versionCode + ")";
         } catch (Exception ignored) {
         }
-        report.append("Liberty Recompiled for Android ").append(version).append('\n');
+        report.append(getString(R.string.app_name)).append(" for Android ").append(version).append('\n');
         report.append("time: ").append(new java.util.Date()).append('\n');
         report.append("device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" (").append(Build.DEVICE).append(", board ").append(Build.BOARD)

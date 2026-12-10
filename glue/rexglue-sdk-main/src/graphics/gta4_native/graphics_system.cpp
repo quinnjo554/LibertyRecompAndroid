@@ -68,6 +68,7 @@
 #include <xxhash.h>
 
 #include <rex/logging.h>
+#include <rex/perf/frame_rate.h>
 #include <rex/platform.h>
 #include <rex/cvar.h>
 #include <rex/graphics/gta4_native/options.h>
@@ -220,6 +221,10 @@ REXCVAR_DEFINE_UINT32(gta4_native_water_reflection_min_indices, 0, "GTA IV/Graph
                       "Skip indexed draws with fewer indices than this in the water reflection "
                       "capture (0 = draw everything)");
 // Off by default: small objects (bottles, poles, litter) lose their shadows.
+REXCVAR_DEFINE_BOOL(gta4_native_lock_wait_log, false, "GTA IV/Diagnostics",
+                    "Log, every 2 s on Android, the time title command submission spends "
+                    "acquiring the capture, render queue and texture protection locks and "
+                    "waiting on queue backpressure (ms per second)");
 REXCVAR_DEFINE_BOOL(gta4_native_frame_timeline, false, "GTA IV/Diagnostics",
                     "Log per-frame stage times (guest present, worker handoff, recorder start, "
                     "queue submit, publish end) on CLOCK_MONOTONIC, to join with SurfaceFlinger's "
@@ -282,6 +287,17 @@ REXCVAR_DEFINE_BOOL(gta4_native_direct_constant_apply, true, "GTA IV/Graphics/Na
 REXCVAR_DEFINE_BOOL(gta4_native_stamped_protection, true, "GTA IV/Graphics/Native Renderer",
                     "Add each texture to the assembled frame's protection set once per frame, "
                     "not once per draw");
+// P0 value spike (throwaway, never landed). Each switch removes one class of
+// producer work to measure the best-case saving of the capture redesign.
+REXCVAR_DEFINE_BOOL(gta4_spike_no_refcount, false, "GTA IV/Graphics/Native Renderer",
+                    "SPIKE: cached buffer/texture captures hand out control-block-free aliases; "
+                    "every resource handed out that way is leaked forever");
+REXCVAR_DEFINE_BOOL(gta4_spike_no_protection, false, "GTA IV/Graphics/Native Renderer",
+                    "SPIKE: skip texture protection retain/release and never evict or release "
+                    "texture images");
+REXCVAR_DEFINE_BOOL(gta4_spike_lean_constants, false, "GTA IV/Graphics/Native Renderer",
+                    "SPIKE: copy dirty constant groups straight from the dirty words, without "
+                    "building a DirtyStateDelta");
 REXCVAR_DEFINE_BOOL(gta4_native_recheck_vertex_textures, true, "GTA IV/Graphics/Native Renderer",
                     "Re-read textures sampled by vertex shaders once a frame: the title updates "
                     "them in place without an unlock (vehicle deformation)");
@@ -586,6 +602,51 @@ static std::atomic<uint32_t> g_native_memory_profile_marker_requested{0};
 static std::atomic<bool> g_native_memory_profile_deep_active{false};
 static std::atomic<uint32_t> g_native_memory_profile_event_frame{0};
 
+namespace spike {
+// gta4_spike_no_refcount: a resource is pinned on its first cached hand-out
+// and never freed, so aliases without a control block always stay valid.
+std::mutex g_pin_mutex;
+std::unordered_set<const void*> g_pinned;
+std::vector<std::shared_ptr<const void>> g_pins;
+uint64_t g_pinned_bytes = 0;
+
+template <typename T>
+void Pin(const std::shared_ptr<const T>& resource) {
+  std::lock_guard lock(g_pin_mutex);
+  if (!g_pinned.insert(resource.get()).second) return;
+  g_pins.push_back(resource);
+  g_pinned_bytes += resource->payload.capacity();
+  if (!(g_pins.size() % 1024)) {
+    REXLOG_INFO("gta4-spike: pinned {} resources, {} MiB CPU payload", g_pins.size(),
+                g_pinned_bytes >> 20);
+  }
+}
+
+template <typename T>
+std::shared_ptr<const T> Alias(const T* resource) {
+  return std::shared_ptr<const T>(std::shared_ptr<const T>(), resource);
+}
+
+// gta4_spike_lean_constants: dirty-word groups (MSB first) straight to ranges.
+inline void CaptureGroups(uint64_t element_bits, std::span<const uint8_t> source,
+                          uint32_t group_bytes, ConstantPayloadDelta& result) {
+  result.ranges.clear();
+  result.payload.clear();
+  result.complete_snapshot = false;
+  result.payload.reserve(size_t(std::popcount(element_bits)) * group_bytes);
+  while (element_bits) {
+    const uint32_t first = uint32_t(std::countr_zero(element_bits));
+    const uint32_t run = uint32_t(std::countr_one(element_bits >> first));
+    const uint32_t offset = first * group_bytes;
+    const uint32_t bytes = run * group_bytes;
+    result.ranges.push_back({offset, uint32_t(result.payload.size()), bytes});
+    result.payload.insert(result.payload.end(), source.begin() + offset,
+                          source.begin() + offset + bytes);
+    element_bits = first + run == 64 ? 0 : element_bits & ~((uint64_t{1} << (first + run)) - 1);
+  }
+}
+}  // namespace spike
+
 extern "C" __attribute__((visibility("default"))) int rex_gta4_native_profile_start() {
   g_native_profile_capture_requested.store(true, std::memory_order_release);
   return 1;
@@ -710,6 +771,47 @@ std::array<std::atomic<uint32_t>, 32> g_light_reuse_failures{};
 uint32_t MaxQueuedTitlePresents() {
   return std::clamp<uint32_t>(REXCVAR_GET(gta4_native_max_queued_frames), 1, 4);
 }
+
+// gta4_native_lock_wait_log. Every wait is timed while SubmitTitleCommand holds
+// command_capture_mutex_, which guards this state. A zero begin means the
+// cvar was off when the wait started.
+struct ProducerLockWaits {
+  enum Kind { kCapture, kRender, kBackpressure, kProtection, kCount };
+  static constexpr uint64_t kWindowNs = 2'000'000'000;
+  static uint64_t Now(bool enabled) {
+    return enabled ? uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count())
+                   : 0;
+  }
+  void Add(Kind kind, uint64_t begin) {
+    if (begin) ns[kind] += Now(true) - begin;
+  }
+  void Report() {
+    const uint64_t now = Now(true);
+    if (!window_begin) {
+      ns = {};
+      window_begin = now;
+      return;
+    }
+    const uint64_t elapsed = now - window_begin;
+    if (elapsed < kWindowNs) return;
+#if REX_PLATFORM_ANDROID
+    const double ms_per_second = 1000.0 / double(elapsed);
+    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                        "lock-wait: capture=%.2f render=%.2f backpressure=%.2f protection=%.2f "
+                        "ms/s over %.1fs",
+                        ns[kCapture] * ms_per_second, ns[kRender] * ms_per_second,
+                        ns[kBackpressure] * ms_per_second, ns[kProtection] * ms_per_second,
+                        elapsed / 1e9);
+#endif
+    ns = {};
+    window_begin = now;
+  }
+  std::array<uint64_t, kCount> ns{};
+  uint64_t window_begin = 0;  // 0: restart the window on the next report
+};
+ProducerLockWaits g_producer_lock_waits;
 
 std::unique_lock<std::mutex> LockWithSpin(std::mutex& mutex) {
   std::unique_lock lock(mutex, std::defer_lock);
@@ -3961,8 +4063,17 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
       (g_native_profile_transport_active.load(std::memory_order_acquire) ||
        g_native_profile_capture_requested.load(std::memory_order_acquire));
   const uint64_t capture_begin = profile_transport ? profile::CpuTick() : 0;
+  const bool lock_wait_log = REXCVAR_GET(gta4_native_lock_wait_log);
+  const uint64_t capture_wait_begin = ProducerLockWaits::Now(lock_wait_log);
   std::unique_lock capture_lock(command_capture_mutex_);
   const uint64_t capture_acquired = profile_transport ? profile::CpuTick() : 0;
+  ProducerLockWaits& lock_waits = g_producer_lock_waits;
+  if (lock_wait_log) {
+    lock_waits.Add(ProducerLockWaits::kCapture, capture_wait_begin);
+    lock_waits.Report();
+  } else if (lock_waits.window_begin) {
+    lock_waits.window_begin = 0;
+  }
   if (!phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
       REXCVAR_GET(gta4_native_coalesce_state_commands) &&
       CoalesceStateCommand(title_command, title_command_size)) {
@@ -4018,8 +4129,13 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   // State absorbed since the previous queued command travels with this one.
   if (!producer_pending_state_.empty()) native_command.pending_state.swap(producer_pending_state_);
   producer_pending_state_.clear();
-  CollectTextureProtection(native_command);
-  QueueTextureProtection(native_command, true);
+  if (!REXCVAR_GET(gta4_spike_no_protection)) {
+    CollectTextureProtection(native_command);
+    const uint64_t protection_wait_begin = ProducerLockWaits::Now(lock_wait_log);
+    std::lock_guard protection_lock(queued_protection_mutex_);
+    lock_waits.Add(ProducerLockWaits::kProtection, protection_wait_begin);
+    QueueTextureProtectionLocked(native_command, true);
+  }
   if (stageable && !phone_envelope && !tv_envelope && !fire_envelope && !profile_transport &&
       REXCVAR_GET(gta4_native_stage_draw_commands)) {
     staged_draw_commands_.push_back(std::move(native_command_owner));
@@ -4030,13 +4146,18 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   bool wake_worker = false;
   {
     const uint64_t queue_lock_begin = profile_transport ? profile::CpuTick() : 0;
+    const uint64_t render_wait_begin = ProducerLockWaits::Now(lock_wait_log);
     std::unique_lock lock = LockWithSpin(render_mutex_);
+    lock_waits.Add(ProducerLockWaits::kRender, render_wait_begin);
     const uint64_t queue_lock_end = profile_transport ? profile::CpuTick() : 0;
     producer_waiting_ = render_queue_.size() >= kMaximumQueuedCommands || queued_title_presents_ >= MaxQueuedTitlePresents();
+    const uint64_t backpressure_wait_begin =
+        producer_waiting_ ? ProducerLockWaits::Now(lock_wait_log) : 0;
     render_condition_.wait(lock, [this]() {
       return !render_worker_running_ ||
              (render_queue_.size() < kMaximumQueuedCommands && queued_title_presents_ < MaxQueuedTitlePresents());
     });
+    lock_waits.Add(ProducerLockWaits::kBackpressure, backpressure_wait_begin);
     const uint64_t backpressure_end = profile_transport ? profile::CpuTick() : 0;
     producer_waiting_ = false;
     if (!render_worker_running_) {
@@ -4904,9 +5025,17 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       if (!dirty_layout_valid) {
         return reject(header.type, "constant-dirty-layout");
       }
+      const bool lean_constants = REXCVAR_GET(gta4_spike_lean_constants);
       DirtyStateDelta& dirty_delta = producer_dirty_delta_;
-      BuildDirtyStateDeltaUnchecked(dirty_words, NativeConstantDirtyLayout(), dirty_delta,
-                                    producer_dirty_scratch_);
+      if (!lean_constants) {
+        BuildDirtyStateDeltaUnchecked(dirty_words, NativeConstantDirtyLayout(), dirty_delta,
+                                      producer_dirty_scratch_);
+      }
+      // The layout's spans: VS groups are word 0 bits 63..0, PS groups word 1
+      // bits 63..8, both MSB first; the boolean bit is word 4 bit 56.
+      const uint64_t lean_vertex_groups = __builtin_bitreverse64(dirty_words[0]);
+      const uint64_t lean_pixel_groups = __builtin_bitreverse64(dirty_words[1] & ~uint64_t{0xFF});
+      const bool lean_booleans = (dirty_words[4] >> 56) & 1;
 
       bool initialize_constants = false;
       if (device != producer_initialized_constant_device_.load(std::memory_order_relaxed)) {
@@ -4923,20 +5052,26 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
           device_state.subspan(kVertexConstantsOffset, kVertexConstantsSize);
       const std::span<const uint8_t> pixel_source =
           device_state.subspan(kPixelConstantsOffset, kPixelConstantsSize);
-      const bool vertex_captured =
-          full_semantic_capture
-              ? CaptureCompleteConstantSnapshot(
-                    vertex_source, native_command.shader_constant_delta.vertex_constants)
-              : CaptureConstantPayloadDelta(vertex_source, dirty_delta.vertex_constant_ranges,
-                                            kNativeConstantGroupBytes,
-                                            native_command.shader_constant_delta.vertex_constants);
-      const bool pixel_captured =
-          full_semantic_capture
-              ? CaptureCompleteConstantSnapshot(
-                    pixel_source, native_command.shader_constant_delta.pixel_constants)
-              : CaptureConstantPayloadDelta(pixel_source, dirty_delta.pixel_constant_ranges,
-                                            kNativeConstantGroupBytes,
-                                            native_command.shader_constant_delta.pixel_constants);
+      bool vertex_captured = true;
+      bool pixel_captured = true;
+      if (full_semantic_capture) {
+        vertex_captured = CaptureCompleteConstantSnapshot(
+            vertex_source, native_command.shader_constant_delta.vertex_constants);
+        pixel_captured = CaptureCompleteConstantSnapshot(
+            pixel_source, native_command.shader_constant_delta.pixel_constants);
+      } else if (lean_constants) {
+        spike::CaptureGroups(lean_vertex_groups, vertex_source, kNativeConstantGroupBytes,
+                             native_command.shader_constant_delta.vertex_constants);
+        spike::CaptureGroups(lean_pixel_groups, pixel_source, kNativeConstantGroupBytes,
+                             native_command.shader_constant_delta.pixel_constants);
+      } else {
+        vertex_captured = CaptureConstantPayloadDelta(
+            vertex_source, dirty_delta.vertex_constant_ranges, kNativeConstantGroupBytes,
+            native_command.shader_constant_delta.vertex_constants);
+        pixel_captured = CaptureConstantPayloadDelta(
+            pixel_source, dirty_delta.pixel_constant_ranges, kNativeConstantGroupBytes,
+            native_command.shader_constant_delta.pixel_constants);
+      }
       if (light_semantic_capture) {
         native_command.captured_vertex_constants_hash =
             XXH3_64bits(vertex_source.data(), vertex_source.size());
@@ -4947,13 +5082,21 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         return reject(header.type, "constant-delta-capture");
       }
       native_command.shader_constant_delta.booleans_present =
-          full_semantic_capture || dirty_delta.boolean_constant_mask.Any();
+          full_semantic_capture ||
+          (lean_constants ? lean_booleans : dirty_delta.boolean_constant_mask.Any());
       if (native_command.shader_constant_delta.booleans_present) {
         native_command.shader_constant_delta.booleans = {LoadGuestWord(device_state, 0x2780),
                                                          LoadGuestWord(device_state, 0x2790)};
       }
       native_command.shader_constant_delta.compare_snapshot = compare_transport;
-      native_command.dirty_components = dirty_delta.TouchedComponents();
+      if (lean_constants) {
+        native_command.dirty_components =
+            (lean_vertex_groups ? DirtyStateComponentBit(DirtyStateComponent::kVertexConstants) : 0) |
+            (lean_pixel_groups ? DirtyStateComponentBit(DirtyStateComponent::kPixelConstants) : 0) |
+            (lean_booleans ? DirtyStateComponentBit(DirtyStateComponent::kBooleanConstants) : 0);
+      } else {
+        native_command.dirty_components = dirty_delta.TouchedComponents();
+      }
       if (dirty_words[3]) {
         native_command.dirty_components |=
             DirtyStateComponentBit(DirtyStateComponent::kTextureFetchStages) |
@@ -5281,12 +5424,27 @@ Gta4NativeGraphicsSystem::CaptureBufferResource(uint32_t handle) {
     cache_slot.size = data_size;
     cache_slot.epoch = cache_epoch;
     cache_slot.resource = resource;
+    cache_slot.spike_raw = nullptr;
   };
   if (cache_slot.handle == handle && cache_slot.epoch == cache_epoch &&
       cache_slot.flags == flags && cache_slot.address == data_address &&
       cache_slot.size == data_size && !metadata->guest_locked &&
       !buffer_fast_path_disabled_.load(std::memory_order_relaxed)) {
-    if (auto cached = cache_slot.resource.lock()) {
+    const bool spike_no_refcount = REXCVAR_GET(gta4_spike_no_refcount);
+    std::shared_ptr<const NativeBufferResource> locked;
+    const NativeBufferResource* cached = spike_no_refcount ? cache_slot.spike_raw : nullptr;
+    if (!cached) {
+      locked = cache_slot.resource.lock();
+      cached = locked.get();
+      if (cached && spike_no_refcount) {
+        spike::Pin(locked);
+        cache_slot.spike_raw = cached;
+      }
+    }
+    const auto hand_out = [&]() {
+      return spike_no_refcount ? spike::Alias(cached) : std::move(locked);
+    };
+    if (cached) {
       // Already validated (or captured) this frame, and no unlock since: the
       // slot is dropped when the handle is dirtied. Meshes drawn many times a
       // frame then skip the cold shadow compare and the stores into the
@@ -5294,7 +5452,7 @@ Gta4NativeGraphicsSystem::CaptureBufferResource(uint32_t handle) {
       if (REXCVAR_GET(gta4_native_buffer_validation_per_frame) &&
           cached->last_used_frame.load(std::memory_order_relaxed) ==
               g_native_memory_profile_event_frame.load(std::memory_order_relaxed)) {
-        return cached;
+        return hand_out();
       }
       const uint8_t* cached_data = memory_->TranslateVirtual<const uint8_t*>(data_address);
       if (cached_data) {
@@ -5311,7 +5469,7 @@ Gta4NativeGraphicsSystem::CaptureBufferResource(uint32_t handle) {
           cached->last_used_frame.store(
               g_native_memory_profile_event_frame.load(std::memory_order_relaxed),
               std::memory_order_relaxed);
-          return cached;
+          return hand_out();
         }
       }
     }
@@ -5468,7 +5626,14 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
   const uint64_t epoch = texture_resources_epoch_.load(std::memory_order_acquire);
   if (slot.handle == handle && slot.epoch == epoch && slot.fetch == fetch_words &&
       stage < kShaderTextureCount) {
-    if (auto cached = slot.resource.lock()) {
+    if (REXCVAR_GET(gta4_spike_no_refcount)) {
+      if (slot.spike_raw) return spike::Alias(slot.spike_raw);
+      if (auto cached = slot.resource.lock()) {
+        spike::Pin(cached);
+        slot.spike_raw = cached.get();
+        return spike::Alias(slot.spike_raw);
+      }
+    } else if (auto cached = slot.resource.lock()) {
       return cached;
     }
     slot.handle = 0;
@@ -5480,6 +5645,7 @@ Gta4NativeGraphicsSystem::CaptureTextureResource(uint32_t handle,
     slot.fetch = fetch_words;
     slot.epoch = epoch;
     slot.resource = resource;
+    slot.spike_raw = nullptr;
   }
   return resource;
 }
@@ -6431,6 +6597,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
   // Retains a finished command for the frame being assembled. Pipelined
   // assembly is published to the recorder only at Present.
   auto retain_assembled = [this](NativeCommandPool<NativeCommand>::Owner& owner, bool protect) {
+    protect = protect && !REXCVAR_GET(gta4_spike_no_protection);
     if (pipelined_recording_) {
       if (protect && REXCVAR_GET(gta4_native_stamped_protection)) {
         // Nearly every draw repeats textures already in the set: find the new
@@ -6548,9 +6715,15 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
       lock.unlock();
       // The batch protects these commands now; drop their queue references
       // without holding the queue lock (only this thread writes the batch).
-      std::lock_guard queued_lock(queued_protection_mutex_);
-      for (size_t i = 0; i < worker_command_batch_.size(); ++i)
-        QueueTextureProtectionLocked(worker_command_batch_[i], false);
+      bool release = !REXCVAR_GET(gta4_spike_no_protection);
+      for (size_t i = 0; !release && i < worker_command_batch_.size(); ++i)
+        release = worker_command_batch_[i].protected_generation_count ||
+                  worker_command_batch_[i].protected_generations_overflow;
+      if (release) {
+        std::lock_guard queued_lock(queued_protection_mutex_);
+        for (size_t i = 0; i < worker_command_batch_.size(); ++i)
+          QueueTextureProtectionLocked(worker_command_batch_[i], false);
+      }
     }
     NativeCommandPool<NativeCommand>::Owner command_owner;
     {
@@ -7307,6 +7480,7 @@ void Gta4NativeGraphicsSystem::FinishPresent(NativeCommand& command,
   SignalGuestFrameComplete(present.device, present.submitted_frame);
   ClearNativeFrameCommands();
   UpdateDynamicDrawDistance();
+  rex::perf::RecordPresentedFrame();
 }
 
 void Gta4NativeGraphicsSystem::UpdateDynamicDrawDistance() {
@@ -20355,6 +20529,7 @@ void Gta4NativeGraphicsSystem::CollectProtectedTextureGenerations(
 void Gta4NativeGraphicsSystem::EvictNativeTextureImages(uint32_t submitted_frame,
                                                         bool allocation_recovery) {
   const profile::CpuScope profile_scope(profile::CpuOp::kTextureEviction);
+  if (REXCVAR_GET(gta4_spike_no_protection)) return;
 
   struct Candidate {
     NativeTextureLruKey key{};
@@ -20572,6 +20747,8 @@ void Gta4NativeGraphicsSystem::ReleaseUnusedTextureImages(
                                                 superseded_texture_release_generations_.end());
     superseded_texture_release_generations_.clear();
   }
+  // Spike: nothing is protected, so no image may be released or evicted.
+  if (REXCVAR_GET(gta4_spike_no_protection)) return;
   if (!pending_texture_release_generations_.empty()) {
     CollectProtectedTextureGenerations(present_source, protected_texture_generations_);
   }

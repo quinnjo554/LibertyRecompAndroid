@@ -2061,6 +2061,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     uint32_t size = 0;
     uint64_t epoch = 0;
     std::weak_ptr<const NativeBufferResource> resource;
+    const NativeBufferResource* spike_raw = nullptr;  // gta4_spike_no_refcount: pinned
     bool recent = false;
   };
   // Two-way sets under a multiplicative hash: far views draw a few thousand
@@ -2105,6 +2106,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     std::array<uint32_t, 6> fetch{};
     uint64_t epoch = 0;
     std::weak_ptr<const NativeTextureResource> resource;
+    const NativeTextureResource* spike_raw = nullptr;  // gta4_spike_no_refcount: pinned
     bool recent = false;
   };
   std::array<TextureCaptureCacheSlot, 4096> texture_capture_cache_{};  // command_capture_mutex_

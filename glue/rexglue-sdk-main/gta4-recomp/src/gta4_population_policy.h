@@ -1,10 +1,22 @@
 #ifndef GTA4_POPULATION_POLICY_H_
 #define GTA4_POPULATION_POLICY_H_
 
+#include <array>
 #include <cmath>
 #include <limits>
+#include <string_view>
+
+#include <rex/platform.h>
 
 namespace gta4::population {
+
+// Advanced menu density choices, 0% to 100% of the original game's density,
+// written as a double cvar prints itself back (std::to_string).
+inline constexpr std::array<std::string_view, 6> kDensityChoiceValues = {
+    "0.000000", "0.200000", "0.400000", "0.600000", "0.800000", "1.000000"};
+
+// 40% keeps handhelds near 30 FPS; PCs start at the original density.
+inline constexpr double kDefaultDensityScale = REX_PLATFORM_ANDROID ? 0.4 : 1.0;
 
 // Apply a host-configured scale to one of GTA IV's population multipliers.
 // Non-positive guest values are preserved because the game uses zero to

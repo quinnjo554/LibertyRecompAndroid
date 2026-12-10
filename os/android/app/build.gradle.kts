@@ -16,6 +16,12 @@ plugins {
 val sdlJavaDir = rootProject.file(
     "../../glue/rexglue-sdk-main/thirdparty/sdl3/android-project/app/src/main/java")
 
+// The commit goes into versionName, so launch and crash reports name the build.
+val gitCommit = providers.exec {
+    commandLine("git", "describe", "--always", "--dirty", "--abbrev=7")
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim().ifEmpty { "unknown" } }
+
 android {
     namespace   = "com.libertyrecomp"
     compileSdk  = 35
@@ -27,7 +33,7 @@ android {
         minSdk        = 29
         targetSdk     = 35
         versionCode   = 18
-        versionName   = "0.5.9.3"
+        versionName   = "0.5.9.3+${gitCommit.get()}"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -51,15 +51,19 @@ class CommandCapture {
     }
   }
   std::shared_ptr<const TemporalCommand> Capture(uint32_t device) const {
-    if (pending_.owner.lock() != identity_ || !pending_.command ||
-        pending_.command->device != device) return {};
+    if (!Owns() || !pending_.command || pending_.command->device != device) return {};
     return pending_.command;
   }
   void Reset() {
-    if (pending_.owner.lock() == identity_) pending_ = {};
+    if (Owns()) pending_ = {};
   }
 
  private:
+  // Ownership equivalence: no atomic reference-count traffic per draw. While
+  // this capture lives, a weak_ptr sharing identity_'s control block is ours.
+  bool Owns() const {
+    return !pending_.owner.owner_before(identity_) && !identity_.owner_before(pending_.owner);
+  }
   struct Pending {
     std::weak_ptr<const char> owner;
     std::shared_ptr<const TemporalCommand> command;

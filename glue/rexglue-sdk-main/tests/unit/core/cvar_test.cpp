@@ -699,3 +699,26 @@ TEST_CASE("Invalid explicit CLI values do not suppress a valid saved setting", "
   std::filesystem::remove(path);
   rex::cvar::testing::ResetAllForTesting();
 }
+
+TEST_CASE("A repeated command-line option keeps the rest of the command line", "[cvar]") {
+  rex::cvar::testing::ResetAllForTesting();
+  char program[] = "test", first[] = "--test_string_flag=first", flag[] = "--test_bool_flag=true",
+       last[] = "--test_string_flag=last", number[] = "--test_int32_flag=7";
+  char* args[] = {program, first, flag, last, number};
+  rex::cvar::Init(int(std::size(args)), args);
+  CHECK(REXCVAR_GET(test_string_flag) == "last");
+  CHECK(REXCVAR_GET(test_bool_flag));
+  CHECK(REXCVAR_GET(test_int32_flag) == 7);
+  rex::cvar::testing::ResetAllForTesting();
+}
+
+TEST_CASE("A repeated boolean flag takes its last value", "[cvar]") {
+  rex::cvar::testing::ResetAllForTesting();
+  char program[] = "test", on[] = "--test_bool_flag=true", off[] = "--test_bool_flag=false",
+       number[] = "--test_int32_flag=9";
+  char* args[] = {program, on, off, number};
+  rex::cvar::Init(int(std::size(args)), args);
+  CHECK_FALSE(REXCVAR_GET(test_bool_flag));
+  CHECK(REXCVAR_GET(test_int32_flag) == 9);
+  rex::cvar::testing::ResetAllForTesting();
+}

@@ -12,7 +12,21 @@ JOBS="${1:-$(( $(nproc) > 3 ? $(nproc) - 2 : 1 ))}"
 [ -d "$ANDROID_NDK" ] || { echo "no NDK at $ANDROID_NDK"; exit 1; }
 
 python "$APP_DIR/scripts/materialize_symlinks.py"
-"$APP_DIR/scripts/setup_host_tools.sh"
+# Host shader tools (setup_host_tools.sh): Windows gets DXC and glslang in
+# out/host-tools; Linux gets a newer libdxcompiler.so there for the bundled
+# dxc-linux and finds glslangValidator and spirv-val on PATH.
+HOST_TOOL_FLAGS=()
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    bash "$APP_DIR/scripts/setup_host_tools.sh"
+    HOST_TOOL_FLAGS=(
+      -DGTA4_NATIVE_SPIRV_VAL="$(winpath "$ANDROID_NDK/shader-tools/windows-x86_64/spirv-val.exe")"
+      -DGTA4_NATIVE_GLSLANG_VALIDATOR="$(winpath "$REPO/out/host-tools/glslang/bin/glslangValidator.exe")"
+      -DGTA4_NATIVE_DXC_LIBRARY_PATH="$(winpath "$REPO/out/host-tools/dxc/bin/x64")") ;;
+  Linux)
+    bash "$APP_DIR/scripts/setup_host_tools.sh"
+    HOST_TOOL_FLAGS=(-DGTA4_NATIVE_DXC_LIBRARY_PATH="$REPO/out/host-tools/dxc-linux/lib") ;;
+esac
 
 # Snapdragon 865 and every Android 10+ arm64 device we target are ARMv8.2:
 # inline LSE atomics instead of outline-atomic calls, and native ELF TLS
@@ -33,9 +47,7 @@ if [ ! -f "$BUILD_DIR/build.ninja" ] || ! grep -q -- "-fno-emulated-tls" "$BUILD
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DREXGLUE_ENABLE_TRACY=OFF \
-    -DGTA4_NATIVE_SPIRV_VAL="$(cygpath -m "$ANDROID_NDK/shader-tools/windows-x86_64/spirv-val.exe")" \
-    -DGTA4_NATIVE_GLSLANG_VALIDATOR="$(cygpath -m "$REPO/out/host-tools/glslang/bin/glslangValidator.exe")" \
-    -DGTA4_NATIVE_DXC_LIBRARY_PATH="$(cygpath -m "$REPO/out/host-tools/dxc/bin/x64")"
+    "${HOST_TOOL_FLAGS[@]}"
 fi
 
 # Calls between unhooked recompiled functions bypass the weak sub_X aliases so
@@ -46,9 +58,9 @@ fi
 # them crashed in game code. DIRECT_CALLS_ENABLE=1 turns them on.
 DIRECT_CALLS="$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/direct_calls.py"
 if [ "${DIRECT_CALLS_ENABLE:-0}" = "1" ]; then
-  python "$(cygpath -m "$DIRECT_CALLS")" apply
+  python "$(winpath "$DIRECT_CALLS")" apply
 else
-  python "$(cygpath -m "$DIRECT_CALLS")" undo
+  python "$(winpath "$DIRECT_CALLS")" undo
 fi
 echo "== building with $JOBS jobs"
 # Every behaviour-changing cvar must be in the hack registry (safe mode).
@@ -77,7 +89,7 @@ echo "== checks"
 # A hook added after the hooked list was taken must not be bypassed.
 NM_OUT="$(mktemp)"
 "$NDK_BIN/llvm-nm" --defined-only "$BUILD_DIR/glue/gta4-recomp/libmain.so" > "$NM_OUT"
-python "$(cygpath -m "$DIRECT_CALLS")" check "$(cygpath -m "$NM_OUT")" || {
+python "$(winpath "$DIRECT_CALLS")" check "$(winpath "$NM_OUT")" || {
   echo "!! run: direct_calls.py hooks <llvm-nm libmain.so> && direct_calls.py apply, then rebuild"; exit 1; }
 rm -f "$NM_OUT"
 "$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E ' SDL_main$' >/dev/null || {

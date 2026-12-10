@@ -1,3 +1,4 @@
+#include "gta4_population_policy.h"
 #include "gta4_quicksave_hooks.h"
 #include "gta4_aspect_hooks.h"
 #include "gta4_frontend_hooks.h"
@@ -206,6 +207,18 @@ enum class TextId : uint8_t {
   kUltraPerformance,
   kFsr3FrameGeneration,
   kDlssFrameGeneration,
+  kTrafficDensityLabel,
+  kParkedCarDensityLabel,
+  kPedDensityLabel,
+  kScenarioPedDensityLabel,
+  kShowFpsLabel,
+  kPerformanceLogLabel,
+  kPercent0,
+  kPercent20,
+  kPercent40,
+  kPercent60,
+  kPercent80,
+  kPercent100Original,
   kCount,
 };
 
@@ -403,6 +416,14 @@ constexpr std::array kShadowChoices = {
     Choice{"512", TextId::kHigh},
     Choice{"1024", TextId::kUltra},
 };
+constexpr std::array kDensityChoices = {
+    Choice{gta4::population::kDensityChoiceValues[0], TextId::kPercent0},
+    Choice{gta4::population::kDensityChoiceValues[1], TextId::kPercent20},
+    Choice{gta4::population::kDensityChoiceValues[2], TextId::kPercent40},
+    Choice{gta4::population::kDensityChoiceValues[3], TextId::kPercent60},
+    Choice{gta4::population::kDensityChoiceValues[4], TextId::kPercent80},
+    Choice{gta4::population::kDensityChoiceValues[5], TextId::kPercent100Original},
+};
 constexpr std::array kSettings = {
     Setting{"LR_RENDERER", TextId::kRendererLabel, "gpu_plugin", kRendererChoices.data(),
             kRendererChoices.size(), true},
@@ -414,6 +435,14 @@ constexpr std::array kSettings = {
             kAspectChoices.size(), true},
     Setting{"LR_DRAW_DIST", TextId::kDrawDistanceLabel, "gta4_draw_distance_scale", nullptr,
             gta4::draw_distance::kSliderPositions, false, SettingBinding::kDrawDistanceSlider},
+    Setting{"LR_TRAFFIC", TextId::kTrafficDensityLabel, "gta4_traffic_density_scale",
+            kDensityChoices.data(), kDensityChoices.size(), true},
+    Setting{"LR_PARKED", TextId::kParkedCarDensityLabel, "gta4_parked_car_density_scale",
+            kDensityChoices.data(), kDensityChoices.size(), true},
+    Setting{"LR_PEDS", TextId::kPedDensityLabel, "gta4_ped_density_scale",
+            kDensityChoices.data(), kDensityChoices.size(), true},
+    Setting{"LR_SCEN_PEDS", TextId::kScenarioPedDensityLabel, "gta4_scenario_ped_density_scale",
+            kDensityChoices.data(), kDensityChoices.size(), true},
     Setting{"LR_HDR", TextId::kHdrLabel, "gta4_native_hdr_mode", kHdrChoices.data(),
             kHdrChoices.size(), false, SettingBinding::kHdr},
     Setting{"LR_HDR_WHITE", TextId::kPaperWhiteLabel,
@@ -426,6 +455,10 @@ constexpr std::array kSettings = {
             kPresentChoices.size()},
     Setting{"LR_FPS", TextId::kFrameLimitLabel, "gta4_frame_limit", kFrameLimitChoices.data(),
             kFrameLimitChoices.size()},
+    Setting{"LR_SHOW_FPS", TextId::kShowFpsLabel, "gta4_show_fps", kToggleChoices.data(),
+            kToggleChoices.size()},
+    Setting{"LR_PERF_LOG", TextId::kPerformanceLogLabel, "perf_frame_log", kToggleChoices.data(),
+            kToggleChoices.size()},
     Setting{"LR_UPSCALE", TextId::kUpscalingLabel, "gta4_native_upscaler", kUpscalerChoices.data(),
             kUpscalerChoices.size(), true, SettingBinding::kUpscaler},
     Setting{"LR_FSR", TextId::kFsrLabel, "gta4_fsr1_quality", kFsrQualityChoices.data(),
@@ -598,6 +631,18 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "Ultra Performance",
     "FSR 2x",
     "DLSS 2x",
+    "Traffic Density (Restart)",
+    "Parked Cars (Restart)",
+    "Pedestrians (Restart)",
+    "Scenario Peds (Restart)",
+    "FPS Counter",
+    "Performance Log",
+    "0%",
+    "20%",
+    "40%",
+    "60%",
+    "80%",
+    "100% (Original)",
 };
 
 struct NativePageState {

@@ -34,6 +34,7 @@ TEST_CASE("pipeline memo reuses only a completed request on the original snapsho
   Memo copied_memo = memo;
   REQUIRE(copied_memo.Find(&copied_snapshot, fixed, context) == 0);
   REQUIRE(memo.Find(nullptr, fixed, context) == 0);
+  REQUIRE(memo.Find(&snapshot, fixed, context) == 500);
 
   SECTION("diagnostic fixed state changes must return to full pipeline validation") {
     fixed.depth_function = 7;
@@ -116,4 +117,35 @@ TEST_CASE("pipeline lifetime invalidation cannot resurrect recycled Vulkan handl
   context.lifetime = exhausted.epoch();
   memo.Store(&snapshot, fixed, context, 500);
   REQUIRE(memo.Find(&snapshot, fixed, context) == 0);
+}
+
+TEST_CASE("pipeline memo copies start empty and leave the source intact",
+          "[gta4-native][pipeline-memo]") {
+  FixedState fixed;
+  Context context;
+  context.lifetime = 1;
+  const int snapshot = 1;
+  const int copied_snapshot = 2;
+  Memo memo;
+  for (uint32_t i = 0; i < 4; ++i) {
+    fixed.depth_function = i;
+    memo.Store(&snapshot, fixed, context, 500 + i);
+  }
+
+  Memo copied(memo);
+  Memo assigned;
+  assigned.Store(&copied_snapshot, fixed, context, 900);
+  assigned = memo;
+  for (uint32_t i = 0; i < 4; ++i) {
+    fixed.depth_function = i;
+    REQUIRE(memo.Find(&snapshot, fixed, context) == 500 + i);
+    REQUIRE(copied.Find(&snapshot, fixed, context) == 0);
+    REQUIRE(assigned.Find(&snapshot, fixed, context) == 0);
+  }
+  REQUIRE(assigned.Find(&copied_snapshot, fixed, context) == 0);
+
+  // The copy is a working memo for its own owner.
+  copied.Store(&copied_snapshot, fixed, context, 700);
+  REQUIRE(copied.Find(&copied_snapshot, fixed, context) == 700);
+  REQUIRE(memo.Find(&copied_snapshot, fixed, context) == 0);
 }

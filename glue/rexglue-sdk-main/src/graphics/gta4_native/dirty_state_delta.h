@@ -248,7 +248,7 @@ struct DirtyDeltaBuildResult {
 // the destination delta retains their vector capacities, so steady-state draw
 // preparation does not need to allocate while coalescing dirty ranges.
 struct DirtyDeltaScratch {
-  std::vector<uint32_t> dirty_elements;
+  std::vector<uint64_t> element_words;
 };
 
 namespace dirty_state_delta_internal {
@@ -275,24 +275,29 @@ void ForEachDirtyElement(const NativeDirtyWords& dirty_words, const DirtyCompone
 
 inline void BuildRangeSet(const NativeDirtyWords& dirty_words, const DirtyComponentLayout& layout,
                           DirtyRangeSet& result, DirtyDeltaScratch& scratch) {
-  std::vector<uint32_t>& dirty_elements = scratch.dirty_elements;
-  dirty_elements.clear();
-  ForEachDirtyElement(dirty_words, layout,
-                      [&](uint32_t element) { dirty_elements.push_back(element); });
-  std::sort(dirty_elements.begin(), dirty_elements.end());
-  dirty_elements.erase(std::unique(dirty_elements.begin(), dirty_elements.end()),
-                       dirty_elements.end());
+  constexpr uint32_t bits_per_word = std::numeric_limits<uint64_t>::digits;
+  std::vector<uint64_t>& words = scratch.element_words;
+  words.assign(layout.element_count / bits_per_word + (layout.element_count % bits_per_word != 0),
+               0);
+  ForEachDirtyElement(dirty_words, layout, [&](uint32_t element) {
+    words[element / bits_per_word] |= uint64_t{1} << (element % bits_per_word);
+  });
 
   result.ranges.clear();
-  for (uint32_t element : dirty_elements) {
-    if (!result.ranges.empty()) {
-      DirtyElementRange& previous = result.ranges.back();
-      if (element == previous.first + previous.count) {
-        ++previous.count;
-        continue;
+  for (size_t word_index = 0; word_index < words.size(); ++word_index) {
+    uint64_t bits = words[word_index];
+    while (bits) {
+      const uint32_t start = static_cast<uint32_t>(std::countr_zero(bits));
+      const uint32_t run = static_cast<uint32_t>(std::countr_one(bits >> start));
+      const uint32_t first = static_cast<uint32_t>(word_index) * bits_per_word + start;
+      if (!result.ranges.empty() &&
+          result.ranges.back().first + result.ranges.back().count == first) {
+        result.ranges.back().count += run;
+      } else {
+        result.ranges.push_back({first, run});
       }
+      bits = start + run == bits_per_word ? 0 : bits & ~((uint64_t{1} << (start + run)) - 1);
     }
-    result.ranges.push_back({element, 1});
   }
 }
 
